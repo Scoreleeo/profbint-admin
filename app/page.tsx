@@ -803,6 +803,7 @@ async function getPredictions(leagueId: string, season: SeasonValue) {
 
 async function getFinishedFixtureResult(
   fixtureId: number,
+  signal?: AbortSignal,
 ): Promise<FinishedFixtureResult> {
   const apiKey = process.env.API_FOOTBALL_KEY;
   const apiHost = process.env.API_FOOTBALL_HOST || "v3.football.api-sports.io";
@@ -820,6 +821,7 @@ async function getFinishedFixtureResult(
       `https://${apiHost}/fixtures?id=${encodeURIComponent(String(fixtureId))}`,
       {
         cache: "no-store",
+        signal,
         headers: {
           "x-rapidapi-key": apiKey,
           "x-rapidapi-host": apiHost,
@@ -1291,6 +1293,259 @@ async function syncFinishedResults(formData: FormData) {
   );
 }
 
+const STRONGEST_SYNC_MAX_LOOKUPS = 35;
+const STRONGEST_SYNC_BUDGET_MS = 45_000;
+
+function isStoredOutcome(value: string | null): value is Outcome {
+  return value === "HOME" || value === "DRAW" || value === "AWAY";
+}
+
+function normaliseStrongestTeam(name: string) {
+  return name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+async function syncStrongestPicksResults(formData: FormData) {
+  "use server";
+
+  const cookieStore = await cookies();
+  if (cookieStore.get("profbint_admin")?.value !== "true") {
+    redirect("/");
+  }
+
+  const leagueId = String(formData.get("leagueId") || "39");
+  const filter = normaliseFilter(String(formData.get("filter") || "all"));
+  const season = normaliseSeason(String(formData.get("season") || "2026-27"));
+  const sort = normaliseSort(String(formData.get("sort") || "newest"));
+  const href = new URLSearchParams(
+    buildHref({ leagueId, filter, season, sort }).slice(2),
+  );
+
+  // A fresh password check protects this credit-consuming action even if an
+  // unsigned dashboard cookie is supplied. Never include the password in a URL.
+  const adminPassword = process.env.ADMIN_PASSWORD;
+  const password = String(formData.get("password") || "");
+  if (!adminPassword || password !== adminPassword) {
+    href.set("strongestSync", "unauthorized");
+    redirect(`/?${href.toString()}#strongest-picks-sync`);
+  }
+
+  const counts = {
+    checked: 0,
+    alreadySettled: 0,
+    updated: 0,
+    missing: 0,
+    duplicates: 0,
+    invalid: 0,
+    unavailable: 0,
+    failed: 0,
+    deferred: 0,
+    apiCalls: 0,
+  };
+  const notes: string[] = [];
+  function note(fixtureId: number, reason: string) {
+    if (notes.length < 12) notes.push(`${fixtureId}: ${reason}`);
+  }
+
+  let state = "complete";
+  const now = new Date();
+  const deadline = Date.now() + STRONGEST_SYNC_BUDGET_MS;
+  let lookupsBlocked = false;
+
+  try {
+    // Do not spend calls on future matches or matches likely still in progress.
+    const picks = await prisma.strongestPickHistory.findMany({
+      where: {
+        kickoff: { lte: new Date(now.getTime() - 2 * 60 * 60 * 1000) },
+      },
+      orderBy: [{ kickoff: "asc" }, { fixtureId: "asc" }],
+      select: {
+        fixtureId: true,
+        kickoff: true,
+        qualifiedAt: true,
+        homeTeam: true,
+        awayTeam: true,
+      },
+    });
+
+    const fixtures = picks.map((pick) => pick.fixtureId);
+    const predictions = fixtures.length
+      ? await prisma.predictionHistory.findMany({
+          where: { fixtureId: { in: fixtures } },
+          select: {
+            id: true,
+            fixtureId: true,
+            homeTeam: true,
+            awayTeam: true,
+            kickoff: true,
+            status: true,
+            actualResult: true,
+            firstChoice: true,
+            secondChoice: true,
+          },
+        })
+      : [];
+
+    const byFixture = new Map<number, typeof predictions>();
+    for (const prediction of predictions) {
+      if (prediction.fixtureId === null) continue;
+      const matches = byFixture.get(prediction.fixtureId) || [];
+      matches.push(prediction);
+      byFixture.set(prediction.fixtureId, matches);
+    }
+
+    for (const pick of picks) {
+      counts.checked += 1;
+      if (pick.qualifiedAt >= pick.kickoff || pick.fixtureId <= 0) {
+        counts.invalid += 1;
+        note(pick.fixtureId, "invalid pre-match snapshot");
+        continue;
+      }
+
+      const matches = byFixture.get(pick.fixtureId) || [];
+      if (matches.length === 0) {
+        counts.missing += 1;
+        note(pick.fixtureId, "no PredictionHistory record");
+        continue;
+      }
+
+      // Guard against mismatched fixture identities. Do not guess team aliases.
+      const home = normaliseStrongestTeam(pick.homeTeam);
+      const away = normaliseStrongestTeam(pick.awayTeam);
+      if (
+        !home || !away ||
+        matches.some((prediction) =>
+          normaliseStrongestTeam(prediction.homeTeam) !== home ||
+          normaliseStrongestTeam(prediction.awayTeam) !== away
+        )
+      ) {
+        counts.invalid += 1;
+        note(pick.fixtureId, "team names do not match");
+        continue;
+      }
+
+      // Never update a settled prediction or guess which duplicate is canonical.
+      if (
+        matches.every((prediction) =>
+          prediction.status === "RESULTED" &&
+          isStoredOutcome(prediction.actualResult) &&
+          prediction.actualResult === matches[0].actualResult
+        )
+      ) {
+        counts.alreadySettled += 1;
+        continue;
+      }
+      if (matches.length !== 1) {
+        counts.duplicates += 1;
+        note(pick.fixtureId, "duplicate PredictionHistory records; review required");
+        continue;
+      }
+
+      const prediction = matches[0];
+      if (
+        prediction.status !== "PENDING" ||
+        prediction.actualResult !== null ||
+        !prediction.kickoff ||
+        prediction.kickoff > now ||
+        !isStoredOutcome(prediction.firstChoice) ||
+        !isStoredOutcome(prediction.secondChoice)
+      ) {
+        counts.invalid += 1;
+        note(pick.fixtureId, "prediction record incomplete or inconsistent");
+        continue;
+      }
+
+      if (
+        lookupsBlocked ||
+        !process.env.API_FOOTBALL_KEY ||
+        counts.apiCalls >= STRONGEST_SYNC_MAX_LOOKUPS ||
+        Date.now() >= deadline
+      ) {
+        counts.deferred += 1;
+        continue;
+      }
+
+      try {
+        counts.apiCalls += 1;
+        const result = await getFinishedFixtureResult(
+          pick.fixtureId,
+          AbortSignal.timeout(Math.max(1, Math.min(6000, deadline - Date.now()))),
+        );
+
+        if (!result.ok) {
+          counts.failed += 1;
+          note(pick.fixtureId, result.reason);
+          if (
+            result.reason === "api-401" ||
+            result.reason === "api-403" ||
+            result.reason === "api-429" ||
+            result.reason === "missing-api-key"
+          ) {
+            lookupsBlocked = true;
+          }
+          continue;
+        }
+
+        if (!isStoredOutcome(result.actualResult)) {
+          counts.unavailable += 1;
+          note(pick.fixtureId, result.reason);
+          continue;
+        }
+
+        // Conditional write: do not overwrite a result settled by another job,
+        // or settle against choices changed since the record was read.
+        const updated = await prisma.predictionHistory.updateMany({
+          where: {
+            id: prediction.id,
+            fixtureId: pick.fixtureId,
+            status: "PENDING",
+            actualResult: null,
+            firstChoice: prediction.firstChoice,
+            secondChoice: prediction.secondChoice,
+          },
+          data: {
+            actualResult: result.actualResult,
+            firstChoiceResult:
+              prediction.firstChoice === result.actualResult ? "WON" : "LOST",
+            secondChoiceResult:
+              prediction.secondChoice === result.actualResult ? "WON" : "LOST",
+            status: "RESULTED",
+          },
+        });
+        if (updated.count === 1) {
+          counts.updated += 1;
+        } else {
+          counts.deferred += 1;
+          note(pick.fixtureId, "record changed during sync; refresh and retry");
+        }
+      } catch (error) {
+        counts.failed += 1;
+        note(pick.fixtureId, "settlement failed");
+        console.error("Strongest Picks manual settlement failed", pick.fixtureId, error);
+      }
+    }
+  } catch (error) {
+    state = "error";
+    console.error("Strongest Picks manual settlement error", error);
+  }
+
+  if (
+    state === "complete" &&
+    (counts.missing || counts.duplicates || counts.invalid ||
+      counts.unavailable || counts.failed || counts.deferred)
+  ) {
+    state = "partial";
+  }
+
+  href.set("strongestSync", state);
+  href.set("strongestSyncCounts", Object.values(counts).join(","));
+  if (notes.length) href.set("strongestSyncNotes", notes.join("||"));
+  redirect(`/?${href.toString()}#strongest-picks-sync`);
+}
+
 async function updateResult(formData: FormData) {
   "use server";
 
@@ -1414,6 +1669,9 @@ export default async function Home({
     noApiMatch?: string;
     failed?: string;
     debug?: string;
+    strongestSync?: string;
+    strongestSyncCounts?: string;
+    strongestSyncNotes?: string;
   }>;
 }) {
   const cookieStore = await cookies();
@@ -1647,6 +1905,12 @@ export default async function Home({
   const syncDebugLines = params?.debug
     ? params.debug.split("||").filter(Boolean)
     : [];
+
+  const strongestSyncCounts = (params?.strongestSyncCounts || "").split(",");
+  const strongestSyncNotes = (params?.strongestSyncNotes || "")
+    .split("||")
+    .filter(Boolean)
+    .slice(0, 12);
 
   return (
     <main className="min-h-screen bg-slate-950 text-white">
@@ -1938,6 +2202,110 @@ export default async function Home({
                       </div>
                     </div>
                   ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
+        </section>
+
+        <section
+          id="strongest-picks-sync"
+          className="scroll-mt-6 mt-6 rounded-[2rem] border border-sky-500/30 bg-sky-500/10 p-4 shadow-xl md:p-5"
+        >
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+            <div>
+              <h2 className="text-xl font-black text-white">
+                Strongest Picks Results
+              </h2>
+              <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-300">
+                Across all seven leagues. Checks captured picks at least two
+                hours after kickoff, reuses existing results, and requests
+                missing results only for matching pending prediction records
+                (maximum 35 Football API lookups per run). No new predictions
+                are created.
+              </p>
+            </div>
+
+            <form action={syncStrongestPicksResults} className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+              <input type="hidden" name="leagueId" value={selectedLeague.id} />
+              <input type="hidden" name="filter" value={selectedFilter} />
+              <input type="hidden" name="season" value={selectedSeason} />
+              <input type="hidden" name="sort" value={selectedSort} />
+
+              <label className="block">
+                <span className="mb-1 block text-xs font-bold text-slate-300">
+                  Confirm Admin password
+                </span>
+                <input
+                  name="password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  placeholder="Admin password"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-3 text-sm text-white outline-none focus:border-sky-400"
+                />
+              </label>
+
+              <button
+                type="submit"
+                className="rounded-2xl bg-sky-600 px-5 py-3 text-sm font-black text-white hover:bg-sky-500"
+              >
+                Update Strongest Picks Results
+              </button>
+            </form>
+          </div>
+
+          {params?.strongestSync ? (
+            <div className="mt-4 rounded-2xl border border-slate-700 bg-slate-950 p-4">
+              {params.strongestSync === "unauthorized" ? (
+                <p className="text-sm font-bold text-red-300">
+                  Admin password was incorrect or not configured. No results were requested.
+                </p>
+              ) : (
+                <>
+                  <p className="text-sm font-black text-sky-300">
+                    {params.strongestSync === "complete"
+                      ? "Strongest Picks check complete."
+                      : params.strongestSync === "error"
+                        ? "Strongest Picks check stopped due to an error."
+                        : "Strongest Picks check partially complete."}
+                  </p>
+
+                  <div className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
+                    {[
+                      "Checked", "Already settled", "Updated", "Missing records",
+                      "Duplicate records", "Needs review", "No finished result",
+                      "Failed", "Deferred", "Football API calls",
+                    ].map((label, index) => (
+                      <SyncMetric
+                        key={label}
+                        label={label}
+                        value={strongestSyncCounts[index] || "0"}
+                      />
+                    ))}
+                  </div>
+
+                  {strongestSyncNotes.length > 0 ? (
+                    <div className="mt-3 space-y-1 text-xs text-slate-300">
+                      {strongestSyncNotes.map((line, index) => (
+                        <p key={index}>{line}</p>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  <p className="mt-3 text-xs text-slate-400">
+                    Missing, duplicate and inconsistent records are left unchanged.
+                    Deferred records can be checked again. Existing settled results
+                    and captured Strongest Picks are never overwritten.
+                  </p>
+                  <a
+                    href="https://profbint.com/strongest-picks/results"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-3 inline-block text-sm font-bold text-sky-300 hover:text-sky-200"
+                  >
+                    View public Strongest Picks Results
+                  </a>
                 </>
               )}
             </div>
